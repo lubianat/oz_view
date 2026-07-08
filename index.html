@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Signposting-aware OME-Zarr viewer (mock)</title>
+<!--
+  MOCK SIGNPOSTING-AWARE VIEWER (static, GitHub Pages compatible)
+  Usage: index.html?source=<FAIR Signposting landing page URL>
+  Open the browser console (F12) to see the full Signposting trace.
+-->
+<style>
+  :root { color-scheme: light dark; }
+  html, body { margin: 0; height: 100%; }
+  body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+         display: flex; flex-direction: column; background: #000; color: #eee; }
+  #bar { flex: 0 0 auto; padding: .5rem .9rem; font-size: .82rem;
+         background: #161616; border-bottom: 1px solid #2a2a2a;
+         display: flex; gap: .6rem; align-items: center; flex-wrap: wrap; }
+  #bar code { background: #222; padding: .1em .4em; border-radius: 4px; word-break: break-all; }
+  #status { font-weight: 600; }
+  .ok { color: #6bd18a; } .err { color: #ff7a7a; } .work { color: #ffcf6b; }
+  #frame { flex: 1 1 auto; border: 0; width: 100%; background: #000; }
+  a { color: #7fb0ff; }
+</style>
+</head>
+<body>
+  <div id="bar"><span id="status" class="work">Resolving…</span>
+    <span id="detail"></span></div>
+  <iframe id="frame" title="vizarr" allowfullscreen></iframe>
+<script>
+const VIZARR = "https://hms-dbmi.github.io/vizarr/?source=";
+const params = new URLSearchParams(location.search);
+const source = params.get("source");
+
+const statusEl = document.getElementById("status");
+const detailEl = document.getElementById("detail");
+const frame    = document.getElementById("frame");
+
+const TAG = "%c[Signposting]", CSS = "color:#185FA5;font-weight:bold";
+function log(...a)  { console.log(TAG, CSS, ...a); }
+function warn(...a) { console.warn(TAG, CSS, ...a); }
+function err(...a)  { console.error(TAG, CSS, ...a); }
+
+function setStatus(txt, cls) { statusEl.textContent = txt; statusEl.className = cls; }
+function detail(html) { detailEl.innerHTML = html; }
+
+function loadViewer(zarrUrl, how) {
+  log("RESOLVED item →", zarrUrl, "(via " + how + ")");
+  const embed = VIZARR + encodeURIComponent(zarrUrl);
+  log("Embedding vizarr iframe:", embed);
+  console.groupEnd();
+  setStatus("Loaded", "ok");
+  detail("see console (F12) for FAIR Signposting details — item via " + how + ": <code>" + zarrUrl + "</code>");
+  frame.src = embed;
+}
+
+function looksLikeZarr(u) { return /\.zarr\/?($|\?)/.test(u); }
+function abs(href, base) { try { return new URL(href, base).href; } catch { return href; } }
+
+async function fromLinkset(base) {
+  const url = abs("linkset.json", base);
+  log("Step a — trying linkset.json at:", url);
+  const r = await fetch(url, { headers: { accept: "application/linkset+json" } });
+  log("  linkset.json response:", r.status, r.ok ? "OK" : "not OK");
+  if (!r.ok) throw new Error("no linkset");
+  const data = await r.json();
+  const sets = data.linkset || [];
+  log("  linkset members:", sets.length);
+  for (const s of sets) {
+    if (s.anchor)      log("  anchor      :", s.anchor);
+    if (s["cite-as"])  log("  cite-as     :", s["cite-as"].map(x => x.href));
+    if (s.type)        log("  type        :", s.type.map(x => x.href));
+    if (s.describedby) log("  describedby :", s.describedby.map(x => x.href));
+    const items = s.item || [];
+    if (items.length) {
+      log("  item        :", items.map(x => x.href));
+      if (items[0].profile) log("  item.profile:", items[0].profile);
+      let href = abs(items[0].href, base);
+      if (/zarr\.json$/.test(href)) {
+        const root = href.replace(/zarr\.json$/, "");
+        log("  item points at zarr.json → using parent .zarr root:", root);
+        href = root;
+      }
+      return href;
+    }
+  }
+  throw new Error("linkset had no item");
+}
+
+async function fromHtmlHead(base) {
+  log("Step b — fetching landing page HTML:", base);
+  const r = await fetch(base, { headers: { accept: "text/html" } });
+  log("  landing page response:", r.status, r.ok ? "OK" : "not OK");
+  if (!r.ok) throw new Error("landing fetch " + r.status);
+  const html = await r.text();
+  const doc = new DOMParser().parseFromString(html, "text/html");
+
+  const allLinks = [...doc.querySelectorAll("link[rel]")]
+    .map(l => ({ rel: l.getAttribute("rel"), href: l.getAttribute("href"),
+                 type: l.getAttribute("type"), profile: l.getAttribute("profile") }));
+  log("  <head> links found:", allLinks.length);
+  console.table(allLinks);
+
+  const item = doc.querySelector('link[rel~="item"]');
+  if (item && item.getAttribute("href")) {
+    log("  found <link rel=item> href:", item.getAttribute("href"),
+        "profile:", item.getAttribute("profile") || "(none)");
+    return { url: abs(item.getAttribute("href"), base), how: "html <link rel=item>" };
+  }
+
+  warn("  no <link rel=item> — falling back to describedby → zarr.json parent");
+  const links = [...doc.querySelectorAll('link[rel~="describedby"]')];
+  const zj = links.map(l => l.getAttribute("href")).find(h => h && /zarr\.json$/.test(h));
+  if (zj) {
+    const root = abs(zj, base).replace(/zarr\.json$/, "");
+    log("  describedby zarr.json:", zj, "→ .zarr root:", root);
+    return { url: root, how: "html describedby → zarr.json parent" };
+  }
+  throw new Error("no item/describedby in head");
+}
+
+async function resolve() {
+  console.group("%cFAIR Signposting resolution", "color:#0F6E56;font-weight:bold");
+  log("source param:", source);
+
+  if (!source) {
+    err("No ?source= provided.");
+    console.groupEnd();
+    setStatus("No source", "err");
+    detail('Add <code>?source=&lt;landing page URL&gt;</code> to the address.');
+    return;
+  }
+
+  if (looksLikeZarr(source)) {
+    log("source already looks like a .zarr URL → pass-through (no Signposting lookup)");
+    loadViewer(source, "direct .zarr URL");
+    return;
+  }
+  log("source is a landing page → beginning Signposting discovery");
+
+  try {
+    try {
+      const url = await fromLinkset(source);
+      loadViewer(url, "linkset.json");
+      return;
+    } catch (e) {
+      warn("linkset path failed:", e.message, "— falling through to HTML <head>");
+    }
+    const { url, how } = await fromHtmlHead(source);
+    loadViewer(url, how);
+  } catch (e) {
+    err("Resolution failed:", e.message);
+    console.groupEnd();
+    setStatus("Failed", "err");
+    detail("Could not resolve an <code>item</code> from <code>" + source + "</code> — " + e.message +
+           ". The landing page must expose a Signposting <code>item</code> link (via linkset.json or &lt;head&gt;) and allow cross-origin reads.");
+  }
+}
+
+resolve();
+</script>
+</body>
+</html>
